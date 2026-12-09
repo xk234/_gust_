@@ -12273,8 +12273,8 @@ window._libcurlReady = true;
                 lastWorkingWisp = url;
             }
             // WebSocket handshake speed alone does not establish that a relay can
-            const DEFAULT_WISP = "wss://reeyukiwisp.onrender.com/";
-            const LEGACY_DEFAULT_WISPS = new Set(["wss://freewisp.org/", "wss://wisp.freewisp.org/", "wss://wisp.mercurywork.shop/"]);
+            const DEFAULT_WISP = "wss://hurt-agata-liventcord-api-7072e9a6.koyeb.app/";
+            const LEGACY_DEFAULT_WISPS = new Set(["wss://reeyukiwisp.onrender.com/", "wss://freewisp.org/", "wss://wisp.freewisp.org/", "wss://wisp.mercurywork.shop/"]);
             let WISP = (function () {
                 try {
                     let pinned = ls.getItem('gust:wisp:v1');
@@ -12323,7 +12323,6 @@ window._libcurlReady = true;
                 "wss://english.algebra.teacher.vocabulary.homework.forwardersoft.com/wisp/", // 361ms
                 // Additional relays collected from the older GX/GUST, PenguinProxy,
                 // and YukiOS pools. Runtime health ranking determines actual order.
-                "wss://hurt-agata-liventcord-api-7072e9a6.koyeb.app/",
                 "wss://dash.goip.de/wisp/",
                 "wss://wisp.rhw.one/wisp/",
                 "wss://area.forwardersoft.com/wisp/",
@@ -12991,11 +12990,11 @@ window._libcurlReady = true;
             // Shell assets are independent from the selected browsing WISP. Fetch public
             // CDN assets directly first (CORS), then use the WISP relay as a fallback.
             // This lets the UI load even when the configured relay is dead or slow.
-            async function _gustFetchShellAsset(url, priority, label, timeoutMs = 9000) {
+            async function _gustFetchShellAsset(url, priority, label, timeoutMs = 45000) {
                 let lastError = null;
                 try {
                     const controller = new AbortController();
-                    const timer = setTimeout(() => controller.abort(), timeoutMs);
+                    const timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, 5000));
                     try {
                         const response = await fetch(url, {
                             method: 'GET', mode: 'cors', credentials: 'omit',
@@ -13012,23 +13011,18 @@ window._libcurlReady = true;
                 // Direct fetch can be blocked by school filters, CORS, or offline mode.
                 // In that case, try the active relay and let its pool failover logic work.
                 if (typeof queueFetchWithTimeout === 'function' && typeof curl !== 'undefined' && curl) {
-                    for (let attempt = 1; attempt <= 2; attempt++) {
-                        try {
-                            const response = await queueFetchWithTimeout(url, {
-                                internal: true, __forceWispFailover: true,
-                                cache: attempt === 1 ? 'default' : 'no-store',
-                                headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' }
-                            }, priority, timeoutMs);
-                            if (!response || response.skipped || !response.buf || !response.buf.byteLength) {
-                                throw new Error('WISP returned an empty response' + (response?.status ? ' (HTTP ' + response.status + ')' : ''));
-                            }
-                            if (response.status && (response.status < 200 || response.status >= 300)) throw new Error('WISP HTTP ' + response.status);
-                            return { ...response, source: 'wisp' };
-                        } catch (error) {
-                            lastError = error;
-                            if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 300 * attempt));
+                    try {
+                        const response = await queueFetchWithTimeout(url, {
+                            internal: true, __forceWispFailover: true,
+                            cache: 'no-store',
+                            headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' }
+                        }, priority, timeoutMs);
+                        if (!response || response.skipped || !response.buf || !response.buf.byteLength) {
+                            throw new Error('WISP pool returned an empty response' + (response?.status ? ' (HTTP ' + response.status + ')' : ''));
                         }
-                    }
+                        if (response.status && (response.status < 200 || response.status >= 300)) throw new Error('WISP HTTP ' + response.status);
+                        return { ...response, source: 'wisp' };
+                    } catch (error) { lastError = error; }
                 }
                 console.warn('[GUST assets] ' + label + ' unavailable from direct CDN and WISP:', lastError?.message || lastError || 'unknown error');
                 try {
@@ -18930,9 +18924,12 @@ window._libcurlReady = true;
                     hasAlternateWisp = rankPoolCandidates(host, WISP).length > 0 ||
                         (fallbackWisp && fallbackWisp !== WISP);
                 } catch {}
-                const initialAttemptTimeoutMs = hasAlternateWisp && (method === 'GET' || method === 'HEAD')
-                    ? Math.max(1, Math.min(Math.floor(requestTimeoutMs / 2), useFastFailover ? 12000 : requestTimeoutMs))
-                    : requestTimeoutMs;
+                const forceWispFailover = opts.__forceWispFailover === true;
+                const initialAttemptTimeoutMs = forceWispFailover
+                    ? Math.max(1500, Math.min(3500, Math.floor(requestTimeoutMs / 5)))
+                    : hasAlternateWisp && (method === 'GET' || method === 'HEAD')
+                        ? Math.max(1, Math.min(Math.floor(requestTimeoutMs / 2), useFastFailover ? 12000 : requestTimeoutMs))
+                        : requestTimeoutMs;
                 let r;
                 let transferError = null;
                 let transferKind = '';
@@ -18955,7 +18952,8 @@ window._libcurlReady = true;
                 const emptyDocumentResponse = isUnexpectedEmptyDocumentResponse(r, opts);
                 const geoBlockedRedirect = isGeoBlockedSiteRedirect(url, r, opts);
                 const isRateLimitedRead = r.status === 429 && (method === 'GET' || method === 'HEAD');
-                const retryableStatus = r.status >= 500 || isRateLimitedRead;
+                const emptyAssetResponse = forceWispFailover && (!r || r.skipped || !r.buf || !r.buf.byteLength || r.status < 200 || r.status >= 400);
+                const retryableStatus = r.status >= 500 || isRateLimitedRead || emptyAssetResponse;
                 if ((!retryableStatus && !transferError && !emptyJsonResponse && !emptyDocumentResponse && !geoBlockedRedirect) || opts.signal?.aborted) return r;
                 let host;
                 try { host = new URL(url).hostname; } catch { if (transferError) throw transferError; return r; }
@@ -18963,7 +18961,6 @@ window._libcurlReady = true;
                 // Internal shell assets may force safe relay failover even when the
                 // user's browsing round-robin preference is off. This is limited to
                 // explicitly tagged optional asset pulls and still uses the swap lock.
-                const forceWispFailover = opts.__forceWispFailover === true;
                 const srcPageUrl = ('sourceURL' in opts) ? opts.sourceURL : (opts.frameUrl || pageUrl || '');
                 let isSameSiteSub = false;
                 try {
@@ -18976,11 +18973,23 @@ window._libcurlReady = true;
                     if (transferError) throw transferError;
                     return r;
                 }
-                if (transferError || r.status >= 500 || geoBlockedRedirect) markWispFailed(WISP, host, geoBlockedRedirect ? 15 * 60 * 1000 : 5 * 60 * 1000);
+                if (transferError || r.status >= 500 || emptyAssetResponse || geoBlockedRedirect) markWispFailed(WISP, host, geoBlockedRedirect ? 15 * 60 * 1000 : 5 * 60 * 1000);
                 if (geoBlockedRedirect) clearHostCookiesForRetry(host);
                 const userFbWisp = (() => { try { return ls.getItem('gust:fallback:wisp') || ''; } catch { return ''; } })();
                 const fbWisp = userFbWisp || DEFAULT_FALLBACK_WISP;
-                let candidates = (poolOn || isNavigationFetch || geoBlockedRedirect || forceWispFailover) ? rankPoolCandidates(host, WISP).slice(0, geoBlockedRedirect ? 6 : 2) : [];
+                let candidates = [];
+                if (forceWispFailover) {
+                    // Shell assets must not depend on the optional round-robin setting or
+                    // stale persisted health flags. Try ranked servers first, then every
+                    // configured/imported relay that has not already appeared.
+                    const allKnown = [...rankPoolCandidates(host, WISP), ...wispImportedUrls, ...WISP_POOL_DEFAULTS, fbWisp];
+                    for (const candidate of allKnown) {
+                        const clean = _normalizeWispUrl(candidate);
+                        if (clean && clean !== WISP && !candidates.includes(clean)) candidates.push(clean);
+                    }
+                } else {
+                    candidates = (poolOn || isNavigationFetch || geoBlockedRedirect) ? rankPoolCandidates(host, WISP).slice(0, geoBlockedRedirect ? 6 : 2) : [];
+                }
                 if (geoBlockedRedirect) {
                     const ordered = [];
                     for (const extra of [userFbWisp, ...candidates, DEFAULT_WISP, DEFAULT_FALLBACK_WISP, ...WISP_POOL_DEFAULTS]) {
@@ -19008,10 +19017,14 @@ window._libcurlReady = true;
                         for (const cand of candidates) {
                             if (opts.signal?.aborted) break;
                             if (geoBlockedRedirect) clearHostCookiesForRetry(host);
-                            const remainingTimeout = Math.max(1, Math.min(geoBlockedRedirect || isNavigationFetch ? 10000 : 7000, requestTimeoutMs - (Date.now() - requestStartedAt)));
+                            const remainingTimeout = forceWispFailover
+                                ? Math.max(1800, Math.min(4500, Math.floor(requestTimeoutMs / 8)))
+                                : Math.max(1, Math.min(geoBlockedRedirect || isNavigationFetch ? 10000 : 7000, requestTimeoutMs - (Date.now() - requestStartedAt)));
+                            console.info('[GUST assets] trying WISP relay', cand);
                             const attempt = await trySwappedFetch(cand, url, { ...opts, __timeoutMs: remainingTimeout });
                             if (attempt.cloudflareChallenge) return attempt;
                             if (attempt.status >= 200 && attempt.status < 400 &&
+                                (!forceWispFailover || (attempt.buf && attempt.buf.byteLength > 0)) &&
                                 !(emptyJsonResponse && isUnexpectedEmptyJsonResponse(attempt, opts)) &&
                                 !(emptyDocumentResponse && isUnexpectedEmptyDocumentResponse(attempt, opts)) &&
                                 !(geoBlockedRedirect && isGeoBlockedSiteRedirect(url, attempt, opts))) {
@@ -19034,6 +19047,7 @@ window._libcurlReady = true;
                                 log(`<i class="fas fa-circle-check" style="color:var(--ok)"></i>${reason} <span style="color:var(--tx3);font-family:var(--mono)">${h}</span>: ${url.replace(/^https?:\/\//, '').slice(0, 50)}`, 'ok');
                                 return attempt;
                             }
+                            if (forceWispFailover) console.warn('[GUST assets] relay did not serve asset', cand, 'status:', attempt.status);
                             if (transferError || attempt.status >= 500 || (geoBlockedRedirect && isGeoBlockedSiteRedirect(url, attempt, opts))) markWispFailed(cand, host);
                         }
                         if (opts.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
