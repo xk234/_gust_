@@ -26,8 +26,8 @@
     <meta name="description" content="GUST: A service worker -less web proxy" />
     <title>GUST Browser</title>
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Cpath fill='%239de5ff' d='M288 32c0 17.7 14.3 32 32 32h32c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32 14.3-32 32s14.3 32 32 32H352c53 0 96-43 96-96s-43-96-96-96H320c-17.7 0-32 14.3-32 32zm64 352c0 17.7 14.3 32 32 32h32c53 0 96-43 96-96s-43-96-96-96H32c-17.7 0-32 14.3-32 32s14.3 32 32 32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H384c-17.7 0-32 14.3-32 32zM128 512h32c53 0 96-43 96-96s-43-96-96-96H32c-17.7 0-32 14.3-32 32s14.3 32 32 32H160c17.7 0 32 14.3 32 32s-14.3 32-32 32H128c-17.7 0-32 14.3-32 32s14.3 32 32 32z'/%3E%3C/svg%3E" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data:; connect-src ws: wss: blob: data:; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data:; style-src 'unsafe-inline' blob: data:; font-src blob: data:; img-src blob: data:; media-src blob: data:; frame-src blob: data: about:; child-src blob: data: about:; worker-src blob: data:; object-src blob: data:; manifest-src 'none';" />
-    <!-- External shell assets (Google Fonts, Font Awesome, iso-639-1) are fetched strictly via WISP after libcurl connects -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data:; connect-src https: http: ws: wss: blob: data:; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data:; style-src 'unsafe-inline' blob: data:; font-src blob: data:; img-src blob: data:; media-src blob: data:; frame-src blob: data: about:; child-src blob: data: about:; worker-src blob: data:; object-src blob: data:; manifest-src 'none';" />
+    <!-- Shell assets load directly from their CDNs first, then fall back through WISP if direct CORS/network access fails. -->
     <!-- ES module stub: satisfies ECMAScript 6 Modules feature detection -->
     <script type="module">window._esModulesSupported = true;</script>
     <style>
@@ -12273,8 +12273,8 @@ window._libcurlReady = true;
                 lastWorkingWisp = url;
             }
             // WebSocket handshake speed alone does not establish that a relay can
-            const DEFAULT_WISP = "wss://wisp.freewisp.org/";
-            const LEGACY_DEFAULT_WISPS = new Set(["wss://freewisp.org/", "wss://wisp.mercurywork.shop/"]);
+            const DEFAULT_WISP = "wss://reeyukiwisp.onrender.com/";
+            const LEGACY_DEFAULT_WISPS = new Set(["wss://freewisp.org/", "wss://wisp.freewisp.org/", "wss://wisp.mercurywork.shop/"]);
             let WISP = (function () {
                 try {
                     let pinned = ls.getItem('gust:wisp:v1');
@@ -12311,6 +12311,7 @@ window._libcurlReady = true;
             // fastest-first by measured median latency, though rankPoolCandidates
             // re-sorts on live health data at runtime.
             const WISP_POOL_DEFAULTS = [...new Set([
+                DEFAULT_WISP,
                 "wss://definitelyscience.com/wisp/",   // 111ms
                 "wss://mages.io/wisp/",                // 114ms
                 "wss://lichology.com/wisp/",           // 118ms
@@ -12987,31 +12988,51 @@ window._libcurlReady = true;
                     ? '<style>' + window._gustProxiedFontsCss.replace(/<\/style/gi, '<\\/style') + '</style>'
                     : '';
             }
-            // Shell assets are optional enhancements, never a boot dependency. A dead WISP
-            // must not leave these requests pending forever or silently poison the cache.
-            async function _gustFetchShellAsset(url, priority, label, timeoutMs = 10000) {
+            // Shell assets are independent from the selected browsing WISP. Fetch public
+            // CDN assets directly first (CORS), then use the WISP relay as a fallback.
+            // This lets the UI load even when the configured relay is dead or slow.
+            async function _gustFetchShellAsset(url, priority, label, timeoutMs = 9000) {
                 let lastError = null;
-                for (let attempt = 1; attempt <= 2; attempt++) {
+                try {
+                    const controller = new AbortController();
+                    const timer = setTimeout(() => controller.abort(), timeoutMs);
                     try {
-                        const response = await queueFetchWithTimeout(url, {
-                            internal: true,
-                            __forceWispFailover: true,
-                            cache: attempt === 1 ? 'default' : 'no-store',
-                            headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' }
-                        }, priority, timeoutMs);
-                        if (!response || response.skipped || !response.buf || !response.buf.byteLength) {
-                            throw new Error('empty response' + (response?.status ? ' (HTTP ' + response.status + ')' : ''));
+                        const response = await fetch(url, {
+                            method: 'GET', mode: 'cors', credentials: 'omit',
+                            cache: 'default', signal: controller.signal
+                        });
+                        if (!response.ok) throw new Error('direct CDN HTTP ' + response.status);
+                        const buf = await response.arrayBuffer();
+                        if (!buf.byteLength) throw new Error('direct CDN returned an empty response');
+                        return { buf: new Uint8Array(buf), status: response.status,
+                            mime: response.headers.get('content-type') || 'application/octet-stream', source: 'direct' };
+                    } finally { clearTimeout(timer); }
+                } catch (error) { lastError = error; }
+
+                // Direct fetch can be blocked by school filters, CORS, or offline mode.
+                // In that case, try the active relay and let its pool failover logic work.
+                if (typeof queueFetchWithTimeout === 'function' && typeof curl !== 'undefined' && curl) {
+                    for (let attempt = 1; attempt <= 2; attempt++) {
+                        try {
+                            const response = await queueFetchWithTimeout(url, {
+                                internal: true, __forceWispFailover: true,
+                                cache: attempt === 1 ? 'default' : 'no-store',
+                                headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' }
+                            }, priority, timeoutMs);
+                            if (!response || response.skipped || !response.buf || !response.buf.byteLength) {
+                                throw new Error('WISP returned an empty response' + (response?.status ? ' (HTTP ' + response.status + ')' : ''));
+                            }
+                            if (response.status && (response.status < 200 || response.status >= 300)) throw new Error('WISP HTTP ' + response.status);
+                            return { ...response, source: 'wisp' };
+                        } catch (error) {
+                            lastError = error;
+                            if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 300 * attempt));
                         }
-                        if (response.status && (response.status < 200 || response.status >= 300)) throw new Error('HTTP ' + response.status);
-                        return response;
-                    } catch (error) {
-                        lastError = error;
-                        if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 350 * attempt));
                     }
                 }
-                console.warn('[GUST assets] ' + label + ' could not be loaded through the active WISP:', lastError?.message || lastError || 'unknown error');
+                console.warn('[GUST assets] ' + label + ' unavailable from direct CDN and WISP:', lastError?.message || lastError || 'unknown error');
                 try {
-                    log('<i class="fas fa-triangle-exclamation" style="color:var(--warn)"></i><span style="color:var(--tx2)">Optional asset unavailable:</span> <span style="color:var(--tx3)">' + label + ' — ' + String(lastError?.message || 'WISP request failed').slice(0, 120) + '</span>', 'warn');
+                    log('<i class="fas fa-triangle-exclamation" style="color:var(--warn)"></i><span style="color:var(--tx2)">Optional asset unavailable:</span> <span style="color:var(--tx3)">' + label + ' — ' + String(lastError?.message || 'network request failed').slice(0, 120) + '</span>', 'warn');
                 } catch (_) {}
                 return null;
             }
@@ -13043,7 +13064,7 @@ window._libcurlReady = true;
             function loadShellAssetsViaWisp() {
                 if (_gustShellAssetsPromise) return _gustShellAssetsPromise;
                 _gustShellAssetsPromise = (async () => {
-                    if (typeof queueFetch !== 'function' || typeof queueFetchWithTimeout !== 'function' || typeof curl === 'undefined' || !curl) {
+                    if (typeof fetch !== 'function') {
                         _gustShellAssetsPromise = null;
                         return { loaded: 0, failed: 3, skipped: true };
                     }
@@ -13096,6 +13117,12 @@ window._libcurlReady = true;
                     return { loaded, failed };
                 })();
                 return _gustShellAssetsPromise;
+            }
+            // Start shell asset loading immediately; it must not wait for WISP/libcurl.
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', () => loadShellAssetsViaWisp(), { once: true });
+            } else {
+                setTimeout(() => loadShellAssetsViaWisp(), 0);
             }
             function getProxiedPdfJsUrls() {
                 if (_gustPdfJsBlobPromise) return _gustPdfJsBlobPromise;
@@ -30703,6 +30730,10 @@ _VIEWER_DL_JS +
                         _gustNewCurl(WISP, MAX_CONCURRENT);
                         persistWorkingWisp(WISP);
                         loadShellAssetsViaWisp();
+                        // The initial direct-CDN pass may still be in flight when
+                        // libcurl becomes ready; this second pass guarantees that
+                        // WISP fallback gets a turn after the relay is initialized.
+                        setTimeout(() => loadShellAssetsViaWisp(), 10000);
                         log(`<i class="fas fa-circle-check" style="color:var(--ok)"></i><span style="color:var(--ok)">libcurl initialized successfully</span>`, "ok");
                         log(`Ready! (${MAX_CONCURRENT} connections, 1h cache) <span style="color:var(--tx3);font-size:11px;font-family:var(--mono)">via ${WISP.replace(/^wss?:\/\//, '').split('/')[0]}</span>`, "ok");
                     } catch (e) {
@@ -31161,6 +31192,7 @@ _VIEWER_DL_JS +
                         await libcurl.load_wasm();
                         _gustNewCurl(val, MAX_CONCURRENT);
                         loadShellAssetsViaWisp();
+                        setTimeout(() => loadShellAssetsViaWisp(), 10000);
                         log(`WISP switched to <span style="color:var(--tx3);font-size:11px;font-family:var(--mono)">${val.replace(/^wss?:\/\//, '').split('/')[0]}</span>`, 'ok');
                     } catch (e) {
                         log('WISP reconnect failed: ' + e.message, 'err');
