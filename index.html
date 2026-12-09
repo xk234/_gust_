@@ -12987,13 +12987,38 @@ window._libcurlReady = true;
                     ? '<style>' + window._gustProxiedFontsCss.replace(/<\/style/gi, '<\\/style') + '</style>'
                     : '';
             }
-            async function _inlineShellCssViaWisp(cssUrl) {
-                const r = await queueFetch(cssUrl, {
-                    internal: true,
-                    headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' }
-                }, PRIORITY.css || 2);
-                if (!r || !r.buf || !r.buf.byteLength) return '';
-                let css = new TextDecoder('utf-8').decode(r.buf);
+            // Shell assets are optional enhancements, never a boot dependency. A dead WISP
+            // must not leave these requests pending forever or silently poison the cache.
+            async function _gustFetchShellAsset(url, priority, label, timeoutMs = 10000) {
+                let lastError = null;
+                for (let attempt = 1; attempt <= 2; attempt++) {
+                    try {
+                        const response = await queueFetchWithTimeout(url, {
+                            internal: true,
+                            __forceWispFailover: true,
+                            cache: attempt === 1 ? 'default' : 'no-store',
+                            headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' }
+                        }, priority, timeoutMs);
+                        if (!response || response.skipped || !response.buf || !response.buf.byteLength) {
+                            throw new Error('empty response' + (response?.status ? ' (HTTP ' + response.status + ')' : ''));
+                        }
+                        if (response.status && (response.status < 200 || response.status >= 300)) throw new Error('HTTP ' + response.status);
+                        return response;
+                    } catch (error) {
+                        lastError = error;
+                        if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 350 * attempt));
+                    }
+                }
+                console.warn('[GUST assets] ' + label + ' could not be loaded through the active WISP:', lastError?.message || lastError || 'unknown error');
+                try {
+                    log('<i class="fas fa-triangle-exclamation" style="color:var(--warn)"></i><span style="color:var(--tx2)">Optional asset unavailable:</span> <span style="color:var(--tx3)">' + label + ' — ' + String(lastError?.message || 'WISP request failed').slice(0, 120) + '</span>', 'warn');
+                } catch (_) {}
+                return null;
+            }
+            async function _inlineShellCssViaWisp(cssUrl, label) {
+                const r = await _gustFetchShellAsset(cssUrl, PRIORITY.css || 2, label || 'stylesheet');
+                if (!r) return '';
+                const css = new TextDecoder('utf-8').decode(r.buf);
                 const matches = [...css.matchAll(/url\(\s*(['"]?)([^'")\s]+)\1\s*\)/gi)];
                 const seen = new Set();
                 const reps = new Map();
@@ -13003,14 +13028,13 @@ window._libcurlReady = true;
                     try {
                         const abs = new URL(m[2], cssUrl).href;
                         const ext = abs.split('?')[0].split('.').pop().toLowerCase();
-                        const fr = await queueFetch(abs, { internal: true }, PRIORITY.font || 2);
-                        if (fr && fr.buf && fr.buf.byteLength) {
+                        const fr = await _gustFetchShellAsset(abs, PRIORITY.font || 2, (label || 'stylesheet') + ' font');
+                        if (fr) {
                             const mime = ext === 'woff2' ? 'font/woff2' : ext === 'woff' ? 'font/woff' : ext === 'ttf' ? 'font/ttf' : ext === 'otf' ? 'font/otf' : (fr.mime || 'application/octet-stream');
                             reps.set(m[0], 'url("data:' + mime + ';base64,' + Base64.encode(new Uint8Array(fr.buf)) + '")');
-                        } else {
-                            reps.set(m[0], 'url("data:,")');
-                        }
-                    } catch (_) {
+                        } else reps.set(m[0], 'url("data:,")');
+                    } catch (error) {
+                        console.warn('[GUST assets] Font subresource failed:', m[2], error?.message || error);
                         reps.set(m[0], 'url("data:,")');
                     }
                 }));
@@ -13019,56 +13043,57 @@ window._libcurlReady = true;
             function loadShellAssetsViaWisp() {
                 if (_gustShellAssetsPromise) return _gustShellAssetsPromise;
                 _gustShellAssetsPromise = (async () => {
-                    if (typeof queueFetch !== 'function' || typeof curl === 'undefined' || !curl) {
+                    if (typeof queueFetch !== 'function' || typeof queueFetchWithTimeout !== 'function' || typeof curl === 'undefined' || !curl) {
                         _gustShellAssetsPromise = null;
-                        return;
+                        return { loaded: 0, failed: 3, skipped: true };
                     }
                     const tasks = [
                         (async () => {
-                            if (document.getElementById('gustProxiedFA')) return;
-                            try {
-                                const css = await _inlineShellCssViaWisp('https://cdnjs.cloudflare.com/ajax/libs/font-awesome/7.3.1/css/all.min.css');
-                                if (css) {
-                                    window._gustProxiedFontAwesomeCss = css;
-                                    const st = document.createElement('style');
-                                    st.id = 'gustProxiedFA';
-                                    st.textContent = css;
-                                    document.head.appendChild(st);
-                                }
-                            } catch (_) {}
+                            if (document.getElementById('gustProxiedFA')) return true;
+                            const css = await _inlineShellCssViaWisp('https://cdnjs.cloudflare.com/ajax/libs/font-awesome/7.3.1/css/all.min.css', 'Font Awesome');
+                            if (!css) return false;
+                            window._gustProxiedFontAwesomeCss = css;
+                            const st = document.createElement('style');
+                            st.id = 'gustProxiedFA'; st.textContent = css; document.head.appendChild(st);
+                            return true;
                         })(),
                         (async () => {
-                            if (document.getElementById('gustProxiedFonts')) return;
-                            try {
-                                const css = await _inlineShellCssViaWisp('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Space+Grotesk:wght@400;500;600;700&display=swap');
-                                if (css) {
-                                    window._gustProxiedFontsCss = css;
-                                    const st = document.createElement('style');
-                                    st.id = 'gustProxiedFonts';
-                                    st.textContent = css;
-                                    document.head.appendChild(st);
-                                }
-                            } catch (_) {}
+                            if (document.getElementById('gustProxiedFonts')) return true;
+                            const css = await _inlineShellCssViaWisp('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Space+Grotesk:wght@400;500;600;700&display=swap', 'Google Fonts');
+                            if (!css) return false;
+                            window._gustProxiedFontsCss = css;
+                            const st = document.createElement('style');
+                            st.id = 'gustProxiedFonts'; st.textContent = css; document.head.appendChild(st);
+                            return true;
                         })(),
                         (async () => {
-                            if (window._iso639Ready) return;
-                            try {
-                                const r = await queueFetch('https://cdn.jsdelivr.net/npm/iso-639-1@3.1.7/build/index.js', { internal: true }, PRIORITY.other || 4);
-                                if (r && r.buf && r.buf.byteLength) {
-                                    const bUrl = URL.createObjectURL(new Blob([r.buf], { type: 'text/javascript' }));
-                                    const sc = document.createElement('script');
-                                    sc.src = bUrl;
-                                    sc.onload = () => { window._iso639Ready = true; URL.revokeObjectURL(bUrl); };
-                                    sc.onerror = () => { URL.revokeObjectURL(bUrl); };
-                                    document.head.appendChild(sc);
-                                }
-                            } catch (_) {}
+                            if (window._iso639Ready) return true;
+                            const r = await _gustFetchShellAsset('https://cdn.jsdelivr.net/npm/iso-639-1@3.1.7/build/index.js', PRIORITY.other || 4, 'ISO 639-1 language data');
+                            if (!r) return false;
+                            return await new Promise(resolve => {
+                                const bUrl = URL.createObjectURL(new Blob([r.buf], { type: 'text/javascript' }));
+                                const sc = document.createElement('script');
+                                let settled = false;
+                                const finish = ok => {
+                                    if (settled) return;
+                                    settled = true; clearTimeout(timer); URL.revokeObjectURL(bUrl);
+                                    if (ok) window._iso639Ready = true;
+                                    else console.warn('[GUST assets] ISO 639-1 script failed to initialize');
+                                    resolve(!!ok);
+                                };
+                                const timer = setTimeout(() => finish(false), 8000);
+                                sc.src = bUrl; sc.onload = () => finish(true); sc.onerror = () => finish(false);
+                                document.head.appendChild(sc);
+                            });
                         })()
                     ];
-                    await Promise.allSettled(tasks);
-                    if (!window._gustProxiedFontAwesomeCss && !window._gustProxiedFontsCss) {
-                        _gustShellAssetsPromise = null;
-                    }
+                    const results = await Promise.allSettled(tasks);
+                    const loaded = results.filter(x => x.status === 'fulfilled' && x.value === true).length;
+                    const failed = results.length - loaded;
+                    if (failed) console.info('[GUST assets] Shell asset pass complete: ' + loaded + ' loaded, ' + failed + ' unavailable. GUST will continue with built-in styling/fallbacks.');
+                    // Do not memoize a failed pass: a later successful WISP reconnect can retry it.
+                    _gustShellAssetsPromise = null;
+                    return { loaded, failed };
                 })();
                 return _gustShellAssetsPromise;
             }
@@ -13076,8 +13101,8 @@ window._libcurlReady = true;
                 if (_gustPdfJsBlobPromise) return _gustPdfJsBlobPromise;
                 _gustPdfJsBlobPromise = (async () => {
                     const [libR, wrkR] = await Promise.all([
-                        queueFetch('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/6.5.438/pdf.min.mjs', { internal: true }, PRIORITY.script || 2),
-                        queueFetch('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/6.5.438/pdf.worker.min.mjs', { internal: true }, PRIORITY.script || 2)
+                        _gustFetchShellAsset('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/6.5.438/pdf.min.mjs', PRIORITY.script || 2, 'PDF.js module'),
+                        _gustFetchShellAsset('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/6.5.438/pdf.worker.min.mjs', PRIORITY.script || 2, 'PDF.js worker')
                     ]);
                     if (!libR?.buf?.byteLength || !wrkR?.buf?.byteLength) {
                         _gustPdfJsBlobPromise = null;
@@ -13087,16 +13112,24 @@ window._libcurlReady = true;
                         lib: URL.createObjectURL(new Blob([libR.buf], { type: 'text/javascript' })),
                         worker: URL.createObjectURL(new Blob([wrkR.buf], { type: 'text/javascript' }))
                     };
-                })().catch(() => { _gustPdfJsBlobPromise = null; return { lib: '', worker: '' }; });
+                })().catch(error => {
+                    console.warn('[GUST assets] PDF.js initialization failed:', error?.message || error);
+                    _gustPdfJsBlobPromise = null;
+                    return { lib: '', worker: '' };
+                });
                 return _gustPdfJsBlobPromise;
             }
             function getProxiedEpoxyBlobUrl() {
                 if (_gustEpoxyBlobPromise) return _gustEpoxyBlobPromise;
                 _gustEpoxyBlobPromise = (async () => {
-                    const r = await queueFetch('https://cdn.jsdelivr.net/npm/@mercuryworkshop/epoxy-tls@2.1.20-1/full/epoxy-bundled.js', { internal: true }, PRIORITY.script || 2);
+                    const r = await _gustFetchShellAsset('https://cdn.jsdelivr.net/npm/@mercuryworkshop/epoxy-tls@2.1.20-1/full/epoxy-bundled.js', PRIORITY.script || 2, 'Epoxy TLS bundle');
                     if (!r?.buf?.byteLength) { _gustEpoxyBlobPromise = null; return ''; }
                     return URL.createObjectURL(new Blob([r.buf], { type: 'text/javascript' }));
-                })().catch(() => { _gustEpoxyBlobPromise = null; return ''; });
+                })().catch(error => {
+                    console.warn('[GUST assets] Epoxy bundle initialization failed:', error?.message || error);
+                    _gustEpoxyBlobPromise = null;
+                    return '';
+                });
                 return _gustEpoxyBlobPromise;
             }
 
@@ -18900,6 +18933,10 @@ window._libcurlReady = true;
                 let host;
                 try { host = new URL(url).hostname; } catch { if (transferError) throw transferError; return r; }
                 const poolOn = poolModeOn();
+                // Internal shell assets may force safe relay failover even when the
+                // user's browsing round-robin preference is off. This is limited to
+                // explicitly tagged optional asset pulls and still uses the swap lock.
+                const forceWispFailover = opts.__forceWispFailover === true;
                 const srcPageUrl = ('sourceURL' in opts) ? opts.sourceURL : (opts.frameUrl || pageUrl || '');
                 let isSameSiteSub = false;
                 try {
@@ -18907,7 +18944,7 @@ window._libcurlReady = true;
                 } catch {}
                 // Never pause the entire browser fetch queue to swap WISP relays for third-party/ad subresources
                 // or when pool failover is disabled on a non-navigation subresource.
-                const allowRelayFailover = isNavigationFetch || geoBlockedRedirect || (poolOn && (isSameSiteSub || requestPriority < PRIORITY.other));
+                const allowRelayFailover = isNavigationFetch || geoBlockedRedirect || forceWispFailover || (poolOn && (isSameSiteSub || requestPriority < PRIORITY.other));
                 if (!allowRelayFailover) {
                     if (transferError) throw transferError;
                     return r;
@@ -18916,14 +18953,14 @@ window._libcurlReady = true;
                 if (geoBlockedRedirect) clearHostCookiesForRetry(host);
                 const userFbWisp = (() => { try { return ls.getItem('gust:fallback:wisp') || ''; } catch { return ''; } })();
                 const fbWisp = userFbWisp || DEFAULT_FALLBACK_WISP;
-                let candidates = (poolOn || isNavigationFetch || geoBlockedRedirect) ? rankPoolCandidates(host, WISP).slice(0, geoBlockedRedirect ? 6 : 2) : [];
+                let candidates = (poolOn || isNavigationFetch || geoBlockedRedirect || forceWispFailover) ? rankPoolCandidates(host, WISP).slice(0, geoBlockedRedirect ? 6 : 2) : [];
                 if (geoBlockedRedirect) {
                     const ordered = [];
                     for (const extra of [userFbWisp, ...candidates, DEFAULT_WISP, DEFAULT_FALLBACK_WISP, ...WISP_POOL_DEFAULTS]) {
                         if (extra && extra !== WISP && !ordered.includes(extra)) ordered.push(extra);
                     }
                     candidates = ordered.slice(0, 7);
-                } else if (fbWisp && fbWisp !== WISP && !candidates.includes(fbWisp) && (poolOn || isNavigationFetch)) {
+                } else if (fbWisp && fbWisp !== WISP && !candidates.includes(fbWisp) && (poolOn || isNavigationFetch || forceWispFailover)) {
                     candidates.push(fbWisp);
                 }
                 if (!candidates.length) {
