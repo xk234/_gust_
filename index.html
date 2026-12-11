@@ -11278,7 +11278,19 @@ Several C libraries are used, and their licenses are listed below:
         let response_json = c_func_str(_http_get_info, [http_handle]);
         const response_info = JSON.parse(response_json);
         if (!response_info.url) response_info.url = url;
-        let response = this.constructor.create_response(stream, response_info);
+        let response;
+        try {
+          const rawStatus = Number(response_info && response_info.status);
+          if (!Number.isInteger(rawStatus) || (rawStatus !== 101 && (rawStatus < 200 || rawStatus > 599))) {
+            finish_callback(-3);
+            return;
+          }
+          response = this.constructor.create_response(stream, response_info);
+        } catch (responseError) {
+          console.warn("[GUST transport] rejected malformed response headers", responseError);
+          finish_callback(-3);
+          return;
+        }
         
         if (params.redirect === "error" && response.status >= 300 && response.status < 400) {
           finish_callback(-2);
@@ -18891,27 +18903,178 @@ window._libcurlReady = true;
                 return /\b(?:error )?code\s*(?:7|18|28|35|52|55|56|92)\b/.test(message) ||
                     /failed to connect|could not connect|connection (?:reset|closed|timed out)|network error|failed to fetch|socket (?:closed|error)|timed out|operation timed out|empty reply from server|stream error|partial file|incomplete transfer/.test(message);
             }
+            // Last-resort browser-native transports. WISP stays first; these run only
+            // after its pool/retries fail. Public relays are anonymous GET/HEAD-only:
+            // never send cookies, credentials, Authorization, or request bodies.
+            const GUST_PUBLIC_CORS_RELAYS = [
+                { id: 'cors.dev', build: target => 'https://proxy.cors.dev/' + target },
+                { id: 'allorigins', build: target => 'https://api.allorigins.win/raw?url=' + encodeURIComponent(target) }
+            ];
+            function gustGetCorsRelays() {
+                const relays = GUST_PUBLIC_CORS_RELAYS.slice();
+                // Optional custom templates in localStorage key gust:cors-fallbacks:v1.
+                // Each entry is an HTTPS URL containing {url} or %URL% (target URL-encoded).
+                try {
+                    const raw = JSON.parse(localStorage.getItem('gust:cors-fallbacks:v1') || '[]');
+                    if (Array.isArray(raw)) raw.slice(0, 12).forEach((entry, i) => {
+                        const template = String(typeof entry === 'string' ? entry : entry?.url || '').trim();
+                        if (!template || !/^https:\/\//i.test(template) || !/(?:\{url\}|%URL%)/i.test(template)) return;
+                        relays.push({
+                            id: 'custom-' + (i + 1),
+                            build: target => template.replace(/\{url\}/ig, encodeURIComponent(target)).replace(/%URL%/ig, encodeURIComponent(target))
+                        });
+                    });
+                } catch (_) {}
+                return relays;
+            }
+            function gustSafeFallbackHeaders(input) {
+                const safe = {};
+                const allowed = new Set(['accept', 'accept-language', 'if-none-match', 'if-modified-since', 'range']);
+                for (const [k, v] of Object.entries(input || {})) {
+                    if (allowed.has(String(k).toLowerCase())) safe[k] = String(v);
+                }
+                return safe;
+            }
+            async function gustReadNativeResponse(response, requestedUrl, transport) {
+                const buf = response.status === 204 || response.status === 205 || response.status === 304
+                    ? new ArrayBuffer(0) : await response.arrayBuffer();
+                const headers = {};
+                try { response.headers.forEach((v, k) => { headers[String(k).toLowerCase()] = v; }); } catch (_) {}
+                return {
+                    status: Number(response.status) || 502,
+                    mime: headers['content-type'] || '',
+                    buf, headers, finalUrl: response.url || requestedUrl,
+                    fallbackTransport: transport, usedCookies: false
+                };
+            }
+            function newXHR(url, options = {}) {
+                return new Promise((resolve, reject) => {
+                    let xhr;
+                    try { xhr = new _XHR(); } catch (e) { reject(e); return; }
+                    let done = false;
+                    const finish = (fn, value) => {
+                        if (done) return;
+                        done = true;
+                        options.signal?.removeEventListener('abort', abort);
+                        fn(value);
+                    };
+                    const abort = () => {
+                        try { xhr.abort(); } catch (_) {}
+                        finish(reject, new DOMException('Aborted', 'AbortError'));
+                    };
+                    try {
+                        xhr.open(options.method || 'GET', url, true);
+                        xhr.responseType = 'arraybuffer';
+                        xhr.timeout = Math.max(1000, Math.min(30000, options.timeout || 12000));
+                        for (const [k, v] of Object.entries(options.headers || {})) xhr.setRequestHeader(k, v);
+                        xhr.onload = () => {
+                            const headers = {};
+                            String(xhr.getAllResponseHeaders() || '').trim().split(/[\r\n]+/).forEach(line => {
+                                const at = line.indexOf(':');
+                                if (at > 0) headers[line.slice(0, at).trim().toLowerCase()] = line.slice(at + 1).trim();
+                            });
+                            finish(resolve, {
+                                status: xhr.status || 502, mime: headers['content-type'] || '',
+                                buf: xhr.response || new ArrayBuffer(0), headers,
+                                finalUrl: url, fallbackTransport: 'native-xhr', usedCookies: false
+                            });
+                        };
+                        xhr.onerror = () => finish(reject, new TypeError('Native XHR network/CORS failure'));
+                        xhr.ontimeout = () => finish(reject, new Error('Native XHR timed out'));
+                        xhr.onabort = () => finish(reject, new DOMException('Aborted', 'AbortError'));
+                        if (options.signal?.aborted) return abort();
+                        options.signal?.addEventListener('abort', abort, { once: true });
+                        xhr.send(null);
+                    } catch (e) { finish(reject, e); }
+                });
+            }
+            async function doFetchWithAlternateTransports(url, opts = {}) {
+                const method = String(opts.method || 'GET').toUpperCase();
+                if (!['GET', 'HEAD'].includes(method) || opts.signal?.aborted) return null;
+                let target;
+                try { target = new URL(url).href; } catch (_) { return null; }
+                const headers = gustSafeFallbackHeaders(opts.headers);
+                // 1. Original browser fetch: succeeds for same-origin or CORS-enabled targets.
+                try {
+                    const response = await _fetch(target, {
+                        method, headers, mode: 'cors', credentials: 'omit',
+                        redirect: 'follow', cache: 'no-store', signal: opts.signal
+                    });
+                    if (response && response.type !== 'opaque' && response.status >= 200 && response.status <= 599) {
+                        const result = await gustReadNativeResponse(response, target, 'native-fetch');
+                        if (result.status < 500) return result;
+                    }
+                } catch (e) {
+                    if (opts.signal?.aborted || e?.name === 'AbortError') throw e;
+                    console.debug('[GUST fallback] native fetch failed', e);
+                }
+                // 2. Anonymous public CORS relays; no session or secret headers are forwarded.
+                for (const relay of gustGetCorsRelays()) {
+                    if (opts.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+                    try {
+                        const response = await _fetch(relay.build(target), {
+                            method, headers, mode: 'cors', credentials: 'omit',
+                            redirect: 'follow', cache: 'no-store', signal: opts.signal
+                        });
+                        if (!response || response.type === 'opaque' || response.status < 200 || response.status > 599) {
+                            throw new Error('relay returned an unreadable response');
+                        }
+                        const result = await gustReadNativeResponse(response, target, relay.id);
+                        if (result.status >= 200 && result.status < 500) {
+                            console.info('[GUST fallback] recovered request via', relay.id, target);
+                            return result;
+                        }
+                    } catch (e) {
+                        if (opts.signal?.aborted || e?.name === 'AbortError') throw e;
+                        console.debug('[GUST fallback] relay failed', relay.id, e);
+                    }
+                }
+                // 3. XHR is an independent browser transport. It is not itself a CORS bypass,
+                //    but can succeed where fetch handling or an intermediary behaves differently.
+                try {
+                    const direct = await newXHR(target, {
+                        method, headers, signal: opts.signal,
+                        timeout: Math.max(1500, Math.min(12000, Number(opts.__timeoutMs) || 8000))
+                    });
+                    if (direct.status >= 200 && direct.status < 500) return direct;
+                } catch (e) {
+                    if (opts.signal?.aborted || e?.name === 'AbortError') throw e;
+                    console.debug('[GUST fallback] native XHR failed', e);
+                }
+                return null;
+            }
+
             async function doFetchWithRetry(url, opts = {}) {
                 const method = String(opts.method || 'GET').toUpperCase();
                 if (method !== 'GET' && method !== 'HEAD') return doFetchWithPoolRetry(url, opts);
+                let lastResult = null, lastError = null;
                 for (let retry = 0; retry <= 2; retry++) {
                     if (opts.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-                    let result;
                     try {
-                        result = await doFetchWithPoolRetry(url, opts);
+                        lastResult = await doFetchWithPoolRetry(url, opts);
+                        lastError = null;
                     } catch (error) {
-                        if (opts.signal?.aborted || error?.name === 'AbortError' || retry >= 2 || !isRetryableNetworkError(error)) throw error;
+                        lastError = error;
+                        if (opts.signal?.aborted || error?.name === 'AbortError' || retry >= 2 || !isRetryableNetworkError(error)) break;
                         await waitForRetry(retryAfterDelay(null, retry), opts.signal);
                         continue;
                     }
-                    if (result.cloudflareChallenge || !isRetryableResponse(result.status) || retry >= 2 || opts.signal?.aborted) return result;
-                    // Shared relay exit IPs can hit server rate limits sooner than an individual browser.
-                    const delay = result.status === 429
-                        ? rateLimitRetryDelay(result.headers, retry + 1)
-                        : retryAfterDelay(result.headers, retry);
-                    await waitForRetry(delay, opts.signal);
+                    if (lastResult.cloudflareChallenge) return lastResult;
+                    if (!isRetryableResponse(lastResult.status) && lastResult.status !== 403 && lastResult.status !== 404) return lastResult;
+                    if (retry < 2) {
+                        const delay = lastResult.status === 429
+                            ? rateLimitRetryDelay(lastResult.headers, retry + 1)
+                            : retryAfterDelay(lastResult.headers, retry);
+                        await waitForRetry(delay, opts.signal);
+                    }
                 }
+                if (opts.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+                const alternate = await doFetchWithAlternateTransports(url, opts);
+                if (alternate && alternate.status >= 200 && alternate.status < 500) return alternate;
+                if (lastError) throw lastError;
+                return lastResult;
             }
+
             function isGeoBlockedSiteRedirect(requestedUrl, res, opts) {
                 if (!('sourceURL' in (opts || {}))) return false;
                 if (!res || !res.finalUrl) return false;
@@ -37425,12 +37588,12 @@ _VIEWER_DL_JS +
                     ['star', 'Bookmark star', '#bookmarkBtn', 1, 'flex'],
                     ['find', 'Find-in-page button', '#findOmniBtn', 1, 'flex'],
                     ['gobtn', 'Go arrow', '#go', 1, 'flex'],
-                    ['history', 'History button', '#historyBtn', 0, 'grid'],
-                    ['fullscreen', 'Fullscreen button', '#fullscreenBtn', 0, 'grid'],
-                    ['metrics', 'Metrics button', '#metricsBtn', 0, 'grid'],
+                    ['history', 'History button', '#historyBtn', 1, 'grid'],
+                    ['fullscreen', 'Fullscreen button', '#fullscreenBtn', 1, 'grid'],
+                    ['metrics', 'Metrics button', '#metricsBtn', 1, 'grid'],
                     ['settings', 'Settings gear', '#settingsBtn', 1, 'grid'],
-                    ['logs', 'Dev-logs button', '#devToggle', 0, 'grid'],
-                    ['inspector', 'Inspector button', '#codeBtn', 0, 'grid'],
+                    ['logs', 'Dev-logs button', '#devToggle', 1, 'grid'],
+                    ['inspector', 'Inspector button', '#codeBtn', 1, 'grid'],
                     ['ai', 'AI assistant button', '#aiBtn', 1, 'grid'],
                     ['adblock', 'Adblock pill', '#blockToggle', 1, 'grid'],
                     ['status', 'Status pill', '.status-pill', 1, 'flex'],
@@ -37465,6 +37628,21 @@ _VIEWER_DL_JS +
                 let plusCfg = plusDefaults();
                 try { plusCfg = plusNormalize(JSON.parse(ls.getItem(KEYP) || 'null')); } catch (_) {}
                 function plusSave() { try { ls.setItem(KEYP, JSON.stringify(plusCfg)); } catch (_) {} }
+                // Apply the screenshot-matched toolbar preset once, including existing profiles.
+                try {
+                    const _toolbarPresetKey = 'gust:plus:toolbar-preset:2026-12';
+                    if (ls.getItem(_toolbarPresetKey) !== '1') {
+                        Object.assign(plusCfg.mods, {
+                            menu:1, avatar:1, puzzle:1, tabsearch:0, shields:1, rewards:0,
+                            extshield:0, gxo:0, back:1, fwd:1, reload:1, homebtn:1,
+                            chip:1, star:1, find:1, gobtn:1, history:1, fullscreen:1,
+                            metrics:1, settings:1, logs:1, inspector:1, ai:1,
+                            adblock:1, status:1, hover:1, gxsfx:0, gxmusic:0
+                        });
+                        plusSave();
+                        ls.setItem(_toolbarPresetKey, '1');
+                    }
+                } catch (_) {}
 
                 // ── module visibility CSS (generated once) ──
                 (() => {
